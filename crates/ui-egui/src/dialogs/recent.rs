@@ -10,6 +10,10 @@
 //! a file dropped on the window) is covered by one rule. A file that has gone missing is shown
 //! greyed out instead of failing on click; whether each one exists is checked at most every few
 //! seconds while the menu is open, because a session on a network share costs a round trip.
+//!
+//! Beside the sessions, [`crate::UiState::recent_folders`] keeps the folders they live in
+//! ([`sessions_folder`]): the Open and Save As dialogs start in the newest one, and the Start
+//! window lists them.
 
 use crate::SoundApp;
 use serde_json::json;
@@ -43,8 +47,24 @@ pub fn note(list: &mut Vec<String>, path: &str) -> bool {
     true
 }
 
+/// The folder a session lives in, as Open and Save As should start in it: a session saved in a
+/// folder of its own name (`Songs/Mix/Mix.scraft`, as Save As makes them) gives that folder's
+/// parent (`Songs`), where its sibling sessions are; any other gives its own folder.
+pub fn sessions_folder(path: &str) -> Option<String> {
+    let p = Path::new(path);
+    let dir = p.parent().filter(|d| !d.as_os_str().is_empty())?;
+    let own = dir.file_name().is_some_and(|name| Some(name) == p.file_stem());
+    let folder = if own { dir.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(dir) } else { dir };
+    folder.to_str().map(str::to_owned)
+}
+
+/// The newest recent folder that still exists, for a dialog to start in.
+pub fn last_folder(folders: &[String]) -> Option<String> {
+    folders.iter().find(|f| Path::new(f.as_str()).is_dir()).cloned()
+}
+
 /// "name — folder" for a session path.
-fn label(path: &str) -> String {
+pub(crate) fn label(path: &str) -> String {
     let p = Path::new(path);
     let name = p.file_stem().and_then(OsStr::to_str).unwrap_or(path);
     match p.parent().and_then(Path::file_name).and_then(OsStr::to_str) {
@@ -56,14 +76,19 @@ fn label(path: &str) -> String {
 impl SoundApp {
     /// Records the session path if it changed since the last frame (see the module docs).
     pub(crate) fn note_recent_session(&mut self) {
+        // Where Open and Save As start; a cheap comparison, since `ui.set` can change the list too.
+        if self.dialogs.start_dir.as_ref() != self.ui.recent_folders.first() {
+            self.dialogs.start_dir = self.ui.recent_folders.first().cloned();
+        }
         if self.engine.path == self.recent_seen {
             return;
         }
         self.recent_seen.clone_from(&self.engine.path);
-        if let Some(p) = self.recent_seen.clone()
-            && note(&mut self.ui.recent_sessions, &p)
-        {
-            self.recent_changed = true;
+        if let Some(p) = self.recent_seen.clone() {
+            // Both lists, so a session reopened from the top of the list still refreshes its folder.
+            let sessions = note(&mut self.ui.recent_sessions, &p);
+            let folders = sessions_folder(&p).is_some_and(|f| note(&mut self.ui.recent_folders, &f));
+            self.recent_changed |= sessions || folders;
         }
     }
 
@@ -73,7 +98,7 @@ impl SoundApp {
     }
 
     /// Whether each recent session still exists, re-checked at most every [`EXISTS_TTL`] seconds.
-    fn recent_exists(&mut self, now: f64) -> Vec<bool> {
+    pub(crate) fn recent_exists(&mut self, now: f64) -> Vec<bool> {
         let stale = self.recent_checked.as_ref().is_none_or(|(at, list, _)| now - at > EXISTS_TTL || *list != self.ui.recent_sessions);
         if stale {
             let exists = self.ui.recent_sessions.iter().map(|p| Path::new(p).is_file()).collect();
@@ -107,6 +132,7 @@ pub fn menu(app: &mut SoundApp, ui: &mut egui::Ui) {
         ui.separator();
         if ui.button(crate::localization::text("Clear Recent")).clicked() {
             app.ui.recent_sessions.clear();
+            app.ui.recent_folders.clear();
             app.recent_changed = true;
             ui.close();
         }
@@ -152,6 +178,26 @@ mod tests {
     fn label_names_the_session_and_its_folder() {
         assert_eq!(label("/x/on the mob/on the mob.scraft"), "on the mob  —  on the mob");
         assert_eq!(label("solo.scraft"), "solo");
+    }
+
+    #[test]
+    fn a_session_in_its_own_folder_starts_dialogs_beside_it() {
+        assert_eq!(sessions_folder("/Songs/Mix/Mix.scraft").as_deref(), Some("/Songs"));
+        assert_eq!(sessions_folder("/Songs/Takes/Mix.scraft").as_deref(), Some("/Songs/Takes"));
+        assert_eq!(sessions_folder("/Mix/Mix.scraft").as_deref(), Some("/"));
+        assert_eq!(sessions_folder("Mix.scraft"), None, "a bare name has no folder to start in");
+    }
+
+    /// Opening or saving a session notes its folder as well, newest first, once.
+    #[test]
+    fn opening_a_session_notes_its_folder() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        for path in ["/Songs/A/A.scraft", "/Other/B.scraft", "/Songs/C/C.scraft"] {
+            app.engine.path = Some(path.into());
+            app.note_recent_session();
+        }
+        assert_eq!(app.ui.recent_folders, ["/Songs", "/Other"]);
+        assert!(app.take_recent_changed());
     }
 
     #[test]

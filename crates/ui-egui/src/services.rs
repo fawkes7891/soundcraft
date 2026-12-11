@@ -9,6 +9,9 @@ pub struct Services {
     pub pick_open_many: Option<Box<dyn Fn(&str) -> Vec<PathBuf>>>,
     /// The purpose and the file to start from.
     pub pick_save: Option<Box<dyn Fn(&str, &Path) -> Option<PathBuf>>>,
+    /// Pick one `.scraft` session, starting in the given folder. When present, File › Open Session
+    /// (and the Start window) go straight to this picker instead of the path prompt.
+    pub pick_session: Option<Box<dyn Fn(&Path) -> Option<PathBuf>>>,
     /// The folder to start in.
     pub pick_folder: Option<Box<dyn Fn(&Path) -> Option<PathBuf>>>,
     /// The app binary's last step as the app leaves, run once at the end of its `on_exit`. On

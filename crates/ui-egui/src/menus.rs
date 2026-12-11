@@ -26,6 +26,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.clip_list_view", "Clip List", "View > Other Displays > Clip List", None),
     ("window.narrow_mix", "Narrow Mix", "View > Narrow Mix", Some("Cmd+Alt+M")),
     ("window.session_info", "Session Info", "", None),
+    ("window.start", "Start Window", "", None),
     ("window.audio_health", "Session Audio Health", "", None),
     ("window.about", "About SoundCraft", "", None),
     ("window.close", "Close Window", "Window > Close Window", Some("Cmd+W")),
@@ -83,6 +84,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.reduce_visual_effects", "Reduce Visual Effects", "", None),
     ("ui.undo_levels", "Levels of Undo", "", None),
     ("ui.sends_default", "Sends Default to", "", None),
+    ("ui.launch", "At Launch", "", None),
     ("ui.agent_settings", "Agent Settings", "", None),
 ];
 
@@ -160,7 +162,6 @@ pub const AUDIOSUITE: &[(&str, &str)] = &[
 const DIALOG_COMMANDS: &[&str] = &[
     "clip.clear",
     "clip.unloop",
-    "markers.add",
     "track.new",
     "file.bounce_mix",
     "session.new",
@@ -319,6 +320,10 @@ pub fn menu_bar(app: &mut SoundApp, ui: &mut egui::Ui) {
                                     menu_node(app, ui, c, &extra);
                                     if c.path == "File > Open" {
                                         crate::recent::menu(app, ui);
+                                        if ui.button(crate::localization::text("Start Window…")).clicked() {
+                                            let _ = app.run("window.start", json!({"value": true}));
+                                            ui.close();
+                                        }
                                     }
                                     if c.path == "Track > New..." {
                                         instrument_menu(app, ui);
@@ -535,9 +540,9 @@ fn params_for(path: &str, id: &str) -> Value {
     }
 }
 
-/// `ui.agent_settings`: the agent settings of Preferences › AI Agents (`{connectAgents?,
-/// allowAgentControl?, controlPort?, readRoot?, writeRoot?, whenAppClosed?: launch|headless|error}`);
-/// without params, the settings and where the agents link stands.
+/// `ui.agent_settings`: the agent settings of Preferences › AI Agents
+/// (`{controlPort?, readRoot?, writeRoot?, whenAppClosed?: launch|headless|error}`); without params,
+/// the settings and where the agents link stands.
 #[cfg(not(target_arch = "wasm32"))]
 fn agent_settings(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     // Agent folders in force: an agent's request, or input it queued (clicks through Preferences).
@@ -545,18 +550,9 @@ fn agent_settings(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     if p.as_object().is_some_and(|p| !p.is_empty()) && soundcraft_engine::file_access::current().is_some() {
         return Err("the agent settings choose the folders agents may use; only the person can change them, in Preferences › AI Agents".into());
     }
-    // Who lets agents in is the person's own choice: never a control request (`--control` has no
-    // token, so any local program could send it) nor the input one queued (a click on the page).
-    let consent = ["connectAgents", "allowAgentControl"].iter().any(|key| p.get(key).is_some());
-    if consent && (app.remote_request || crate::control::gesture_pending(app)) {
-        return Err(
-            "'Let AI agents use this window' and 'Allow Agent Control' let agents in; only the person can change them, in Preferences › AI Agents"
-                .into(),
-        );
-    }
     match app.agents_mut() {
         Some(agents) => agents.command(p),
-        None => Err("this window doesn't take agents: only a Stable SoundCraft window with preferences does".into()),
+        None => Err("this window doesn't take agents: the ArtCraft Launcher lets agents into a Stable SoundCraft window".into()),
     }
 }
 
@@ -624,6 +620,9 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         app.ui.audiosuite = p.get("process").and_then(Value::as_str).map(str::to_string);
         return;
     }
+    if id == "session.open" && crate::start_window::pick_and_open(app, None).is_some() {
+        return;
+    }
     if wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id) {
         return;
     }
@@ -645,6 +644,9 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
 pub fn invoke_shortcut_dialog(app: &mut SoundApp, id: &str) -> bool {
     if id == "file.import_aaf" {
         let _ = crate::aaf_import::command(app, &json!({}));
+        return true;
+    }
+    if id == "session.open" && crate::start_window::pick_and_open(app, None).is_some() {
         return true;
     }
     (wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id)) || crate::dialogs::ask_to_save(app, id, &json!({}))
@@ -734,6 +736,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         "window.track_list" => toggle(&mut app.ui.show_tracks_list),
         "window.narrow_mix" => toggle(&mut app.ui.narrow_mix),
         "window.session_info" => toggle(&mut app.ui.show_session_info),
+        "window.start" => toggle(&mut app.ui.show_start_window),
         "window.audio_health" => {
             app.audio_health_report = None;
             toggle(&mut app.ui.show_audio_health)
@@ -908,6 +911,20 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             app.ui.sends_default = level;
             json!({"level": level.id()})
         }
+        "ui.launch" => {
+            // No `action` reads the value back.
+            let action = match p.get("action") {
+                None => return Some(Ok(json!({"action": app.ui.launch.id()}))),
+                Some(Value::String(action)) => action.as_str(),
+                Some(other) => return Some(Err(format!("launch action must be a string, not {other}"))),
+            };
+            let Some(action) = crate::preferences::LaunchAction::parse(action) else {
+                return Some(Err(format!("unknown launch action `{action}` (start_window, open_last, new_session or nothing)")));
+            };
+            app.ui.launch = action;
+            app.recent_changed = true;
+            json!({"action": action.id()})
+        }
         "ui.set" => match serde_json::to_value(&app.ui) {
             Ok(mut cur) => {
                 if let (Some(obj), Some(patch)) = (cur.as_object_mut(), p.as_object()) {
@@ -927,6 +944,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                         app.engine.set_history_limit(app.ui.undo_levels);
                         // The list is newest first, so this keeps the newest, as `recent::note` does.
                         app.ui.recent_sessions.truncate(crate::dialogs::recent::MAX_RECENT);
+                        app.ui.recent_folders.truncate(crate::dialogs::recent::MAX_RECENT);
                         if closed_preferences {
                             app.preferences.discard_draft();
                         }

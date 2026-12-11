@@ -174,7 +174,8 @@ fn services() -> Services {
                 "file.bounce_mix" => rfd::FileDialog::new().add_filter("Audio", craft_audio::ENCODE_EXTENSIONS),
                 _ => rfd::FileDialog::new().add_filter("SoundCraft Session", &["scraft"]),
             };
-            if let Some(dir) = path.parent().filter(|dir| dir.is_dir()) {
+            // A new session's own folder doesn't exist yet: start in the folder it will be made in.
+            if let Some(dir) = path.ancestors().skip(1).take(2).find(|dir| dir.is_dir()) {
                 d = d.set_directory(dir);
             }
             if let Some(n) = path.file_name().and_then(std::ffi::OsStr::to_str) {
@@ -182,13 +183,17 @@ fn services() -> Services {
             }
             d.save_file()
         })),
+        pick_session: Some(Box::new(|start: &std::path::Path| {
+            let d = rfd::FileDialog::new().add_filter("SoundCraft Session", &["scraft"]);
+            let d = if start.is_dir() { d.set_directory(start) } else { d };
+            d.pick_file()
+        })),
         pick_folder: Some(Box::new(|start: &std::path::Path| rfd::FileDialog::new().set_directory(start).pick_folder())),
         ..Services::default()
     }
 }
 
-/// The window's agents link: the ArtCraft Launcher's switch (with the suite's `AI-MCP` flag) or
-/// SoundCraft's own consent (without it), the agent settings saved in the
+/// The window's agents link: the ArtCraft Launcher's switch, the agent settings saved in the
 /// settings folder `dir` (where `soundcraft-cli mcp` reads them) and the folders agent requests run
 /// in. With `--control` the launch options manage the control channel for the whole run instead.
 fn agents(ctx: &egui::Context, dir: Option<std::path::PathBuf>, control_port: Option<u16>) -> soundcraft_ui_egui::agents::Agents {
@@ -201,17 +206,16 @@ fn agents(ctx: &egui::Context, dir: Option<std::path::PathBuf>, control_port: Op
         let ctx = ctx.clone();
         move || ctx.request_repaint()
     });
-    // One read of the file, so the settings and the consent come from the same save.
-    let (settings, connect_agents) = dir.as_deref().map(cli::read_agents).unwrap_or_default();
+    let settings = dir.as_deref().map(cli::read_settings).unwrap_or_default();
     let save_dir = dir.clone();
-    let save: soundcraft_ui_egui::agents::SaveFn = Box::new(move |settings, connect_agents| match &save_dir {
-        Some(dir) => cli::write_settings(dir, settings, connect_agents).map_err(|e| format!("couldn't save the agent settings: {e}")),
+    let save: soundcraft_ui_egui::agents::SaveFn = Box::new(move |settings| match &save_dir {
+        Some(dir) => cli::write_settings(dir, settings).map_err(|e| format!("couldn't save the agent settings: {e}")),
         None => Err("SoundCraft has no settings folder, so the agent settings can't be saved".into()),
     });
     let app = format!("SoundCraft {}", env!("SOUNDCRAFT_BUILT_VERSION"));
     let scope_dir = dir.clone();
     let scope: soundcraft_ui_egui::agents::ScopeFn = Box::new(move |folders| agent_scope(folders, scope_dir.as_deref()));
-    let agents = soundcraft_ui_egui::agents::Agents::new(dir, app, switch, connect_agents, settings, save, scope);
+    let agents = soundcraft_ui_egui::agents::Agents::new(dir, app, switch, settings, save, scope);
     match control_port {
         Some(port) => agents.launched_with_control(port),
         None => agents,
@@ -439,9 +443,8 @@ fn main() -> eframe::Result {
                 let rx = control_server::start(port, cc.egui_ctx.clone());
                 app = app.with_control(rx);
             }
-            // Agents in the open window: while agents may use SoundCraft (Let AI agents use this window on
-            // Preferences › AI Agents; with the `AI-MCP` flag, the ArtCraft Launcher's switch), the
-            // window serves agents and publishes where. Not in a Nightly
+            // Agents in the open window: while the ArtCraft Launcher's switch (Settings › AI agents)
+            // names SoundCraft, the window serves agents and publishes where. Not in a Nightly
             // session, which the launcher doesn't list, nor in a run without preferences.
             if !launch_profile::current().is_nightly() && env.prefs_enabled() {
                 app = app.with_agents(agents(&cc.egui_ctx, env.config_dir.clone(), control_port));
@@ -461,6 +464,8 @@ fn main() -> eframe::Result {
             for f in &files {
                 dialogs::open_path(&mut app, f);
             }
+            // Nothing given: Preferences › Operation › At Launch (the Start window by default).
+            soundcraft_ui_egui::start_window::at_launch(&mut app, demo || !files.is_empty());
             // If the system menu bar cannot be built, keep the egui menu bar rather than fail to start.
             #[cfg(target_os = "macos")]
             let menu = match native_menu::NativeMenu::new(&app, &cc.egui_ctx) {

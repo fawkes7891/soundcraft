@@ -28,9 +28,8 @@ pub enum PreferencesPage {
     Collaboration,
     Synchronization,
     /// AI Agents: the shared Agents page of the Craft apps, listed after the reference pages while
-    /// this window takes agents. With the suite's `AI-MCP` flag the ArtCraft Launcher's switch
-    /// decides; without it the page's *Let AI agents use this window* lets agents in. Not in [`Self::ALL`]: it has
-    /// no page shortcut.
+    /// this window takes agents and the suite's `AI-MCP` flag is on (the ArtCraft Launcher's switch
+    /// decides; the page has no switch of its own). Not in [`Self::ALL`]: it has no page shortcut.
     Agents,
 }
 
@@ -124,6 +123,51 @@ impl SendsDefault {
     }
 }
 
+/// What SoundCraft does when it starts without a session to open (Operation › At Launch).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaunchAction {
+    // Stored and set (`ui.set`, `ui.launch`) with the same ids as `id` gives.
+    /// Show the Start window: new, open, recent sessions and folders.
+    #[default]
+    StartWindow,
+    /// Open the most recent session that still exists.
+    OpenLast,
+    /// Open the New Session dialog.
+    NewSession,
+    /// Start with an empty, untitled session.
+    Nothing,
+}
+
+impl LaunchAction {
+    pub const ALL: [Self; 4] = [Self::StartWindow, Self::OpenLast, Self::NewSession, Self::Nothing];
+
+    /// Returns the text shown for this action in the preference selector.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::StartWindow => "Show the Start Window",
+            Self::OpenLast => "Open the Last Session",
+            Self::NewSession => "Create a New Session",
+            Self::Nothing => "Do Nothing",
+        }
+    }
+
+    /// Returns the stable command and persistence identifier for this action.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::StartWindow => "start_window",
+            Self::OpenLast => "open_last",
+            Self::NewSession => "new_session",
+            Self::Nothing => "nothing",
+        }
+    }
+
+    /// Parses a command or persistence identifier into a launch action.
+    pub fn parse(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|a| a.id() == id)
+    }
+}
+
 impl PreferencesPage {
     pub const ALL: [Self; 9] = [
         Self::Display,
@@ -178,10 +222,12 @@ struct PreferencesDraft {
     reduce_visual_effects: ReduceVisualEffects,
     undo_levels: usize,
     sends_default: SendsDefault,
+    launch: LaunchAction,
     theme_edited: bool,
     reduce_visual_effects_edited: bool,
     undo_levels_edited: bool,
     sends_default_edited: bool,
+    launch_edited: bool,
 }
 
 impl PreferencesDraft {
@@ -192,10 +238,12 @@ impl PreferencesDraft {
             reduce_visual_effects: app.ui.reduce_visual_effects,
             undo_levels: app.ui.undo_levels,
             sends_default: app.ui.sends_default,
+            launch: app.ui.launch,
             theme_edited: false,
             reduce_visual_effects_edited: false,
             undo_levels_edited: false,
             sends_default_edited: false,
+            launch_edited: false,
         }
     }
 
@@ -213,6 +261,9 @@ impl PreferencesDraft {
         if !self.sends_default_edited {
             self.sends_default = app.ui.sends_default;
         }
+        if !self.launch_edited {
+            self.launch = app.ui.launch;
+        }
     }
 
     /// Remembers which values the user changed during the current UI frame.
@@ -221,6 +272,7 @@ impl PreferencesDraft {
         self.reduce_visual_effects_edited |= self.reduce_visual_effects != before.reduce_visual_effects;
         self.undo_levels_edited |= self.undo_levels != before.undo_levels;
         self.sends_default_edited |= self.sends_default != before.sends_default;
+        self.launch_edited |= self.launch != before.launch;
     }
 }
 
@@ -254,6 +306,7 @@ enum Control {
     ReduceVisualEffects,
     UndoLevels,
     SendsDefault,
+    Launch,
 }
 
 impl Control {
@@ -270,6 +323,7 @@ impl Control {
             Self::ReduceVisualEffects => "Reduce Visual Effects",
             Self::UndoLevels => "Levels of Undo",
             Self::SendsDefault => "Sends Default to",
+            Self::Launch => "At Launch",
         }
     }
 
@@ -289,6 +343,10 @@ impl Control {
             Self::SendsDefault => {
                 let levels = SendsDefault::ALL.map(|level| both(level.label())).join(" ");
                 format!("{} {levels}", both(self.label()))
+            }
+            Self::Launch => {
+                let actions = LaunchAction::ALL.map(|action| both(action.label())).join(" ");
+                format!("{} {actions}", both(self.label()))
             }
             _ => both(self.label()),
         }
@@ -354,6 +412,7 @@ const DISPLAY: &[Section] = &[
 ];
 
 const OPERATION: &[Section] = &[
+    Section { title: "Launch", controls: &[Control::Launch] },
     Section {
         title: "Transport",
         controls: &[
@@ -898,6 +957,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             let _ = app.run("ui.reduce_visual_effects", json!({"mode": draft.reduce_visual_effects.id()}));
             let _ = app.run("ui.undo_levels", json!({"levels": draft.undo_levels}));
             let _ = app.run("ui.sends_default", json!({"level": draft.sends_default.id()}));
+            let _ = app.run("ui.launch", json!({"action": draft.launch.id()}));
             open = false;
             app.preferences.discard_draft();
         }
@@ -919,12 +979,11 @@ fn preferences_window_height(screen_height: f32) -> f32 {
     (screen_height - PREFERENCES_SCREEN_MARGIN).clamp(PREFERENCES_MIN_HEIGHT, PREFERENCES_WINDOW_HEIGHT)
 }
 
-/// Whether Preferences lists the AI Agents page: this window takes agents. With the suite's
-/// `AI-MCP` flag the page names the launcher's switch; without it, it has *Let AI agents use this window* (the
-/// consent), Allow Agent Control and the Control Port.
+/// Whether Preferences lists the AI Agents page: this window takes agents and the suite's `AI-MCP`
+/// flag is on.
 #[cfg(not(target_arch = "wasm32"))]
 fn agents_page_shown(app: &SoundApp) -> bool {
-    app.agents().is_some()
+    app.agents().is_some_and(crate::agents::Agents::mcp_flag)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -942,40 +1001,17 @@ fn agents_page(app: &mut SoundApp, ui: &mut egui::Ui) {
     use craft_ui::patterns::preferences::SettingsDraft;
     const KEY: &str = "agents";
     let Some(agents) = app.agents() else { return };
-    let (settings, status, mcp_flag) = (agents.settings().clone(), agents.status().clone(), agents.mcp_flag());
-    let connect_agents = agents.connect_agents();
+    let (settings, status) = (agents.settings().clone(), agents.status().clone());
     ui.label(
         RichText::new(crate::localization::text("These settings are saved as you change them; Cancel doesn't undo them."))
             .color(Tokens::current().text_dim),
     );
     ui.add_space(4.0);
-    if !mcp_flag {
-        // SoundCraft's own consent (`connectAgents`, off by default): without the `AI-MCP` flag it
-        // lets agents into this window, on the Control Port below (0 picks a free one).
-        let mut on = connect_agents;
-        if ui.checkbox(&mut on, crate::localization::text("Let AI agents use this window")).changed()
-            && let Err(e) = app.run(crate::agents::SETTINGS_COMMAND, json!({"connectAgents": on}))
-        {
-            app.ui.status = e;
-            return;
-        }
-        ui.add_space(4.0);
-    }
     let mut draft = SettingsDraft::default();
     if draft.replace(&json!({ KEY: &settings })).is_err() {
         return;
     }
-    let out = AgentsPage::new(KEY, &mut draft, &status).mcp_flag(mcp_flag).show(ui);
-    // The shared page says where the link stands only with the flag; without it, a link that can't
-    // serve (a Control Port another program holds, a token file that can't be written) is named
-    // here, in the shared page's words, rather than leaving agents refused without a word.
-    if !mcp_flag
-        && !status.launch_flags
-        && let Some(problem) = status.problem.as_ref().filter(|p| !matches!(p, craft_automation::agents::LinkProblem::NotAllowed))
-    {
-        let words = craft_ui::runtime::env::Env::of(ui).words::<craft_automation::ui::agents::AgentsWords>();
-        ui.label(RichText::new(words.problem(problem, "SoundCraft")).color(Tokens::current().text));
-    }
+    let out = AgentsPage::new(KEY, &mut draft, &status).mcp_flag(true).show(ui);
     if out.browsing.is_some() {
         // SoundCraft gives the shared page no file service: say so rather than do nothing.
         app.ui.status = crate::localization::text("Browse… isn't available on this page yet: type the folder's path.").to_owned();
@@ -984,13 +1020,8 @@ fn agents_page(app: &mut SoundApp, ui: &mut egui::Ui) {
         return;
     }
     let Some(next) = draft.get::<AgentSettings>(KEY).filter(|next| *next != settings) else { return };
-    let params = json!({
-        "allowAgentControl": next.allow_agent_control,
-        "controlPort": next.control_port,
-        "readRoot": next.read_root,
-        "writeRoot": next.write_root,
-        "whenAppClosed": next.when_app_closed,
-    });
+    let params =
+        json!({"controlPort": next.control_port, "readRoot": next.read_root, "writeRoot": next.write_root, "whenAppClosed": next.when_app_closed});
     if let Err(e) = app.run(crate::agents::SETTINGS_COMMAND, params) {
         app.ui.status = e;
     }
@@ -1137,6 +1168,13 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
                 },
             );
         }
+        Control::Launch => {
+            egui::ComboBox::new(id, label("At Launch")).selected_text(crate::localization::text(draft.launch.label())).show_ui(ui, |ui| {
+                for action in LaunchAction::ALL {
+                    ui.selectable_value(&mut draft.launch, action, crate::localization::text(action.label()));
+                }
+            });
+        }
         Control::Check(text) => {
             let mut value = false;
             ui.add_enabled(false, egui::Checkbox::new(&mut value, label(text)))
@@ -1239,18 +1277,11 @@ mod tests {
         value.chars().next().is_none_or(|c| c.is_ascii_digit() || matches!(c, '−' | '-' | '—' | '.' | ' ' | '|'))
     }
 
-    /// AGENTS.md rule 16: a feature PR adds English only, translations are added in
-    /// storytold/craft-i18n, and a string without one shows in English. So a preference text the
-    /// pt-BR catalog lacks is reported here, not a failure.
     #[test]
-    fn preference_texts_without_a_portuguese_translation_are_reported() {
-        let (mut total, mut missing) = (0usize, Vec::new());
+    fn every_preference_text_has_a_portuguese_translation() {
+        let mut missing = Vec::new();
         let mut check = |text: &str| {
-            if is_numeric(text) {
-                return;
-            }
-            total += 1;
-            if !crate::localization::has_pt_br_entry(text) {
+            if !is_numeric(text) && !crate::localization::has_pt_br_entry(text) {
                 missing.push(text.to_owned());
             }
         };
@@ -1272,10 +1303,8 @@ mod tests {
                 }
             }
         }
-        assert!(missing.len() < total, "the pt-BR catalog translates none of the {total} preference texts");
-        if !missing.is_empty() {
-            eprintln!("pt-BR: {} of {total} preference texts have no entry and show in English: {missing:?}", missing.len());
-        }
+        // Names that are the same in both languages are listed by the catalog as identity entries.
+        assert!(missing.is_empty(), "preference texts without a pt-BR entry: {missing:?}");
     }
 
     #[test]

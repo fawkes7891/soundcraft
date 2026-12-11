@@ -57,6 +57,7 @@ pub use dialogs::ops_windows;
 use dialogs::recent;
 pub use dialogs::recovery;
 pub use dialogs::spot;
+pub use dialogs::start_window;
 pub use panels::extra_windows;
 pub use panels::midi_editor;
 pub use panels::sampler_window;
@@ -67,7 +68,6 @@ pub use panels::windows;
 mod app;
 mod capture;
 mod services;
-mod solo_mute;
 mod state;
 
 #[cfg(test)]
@@ -99,6 +99,15 @@ pub fn build_version() -> &'static str {
 pub struct UiState {
     /// File › Open Recent, newest first (see `recent`).
     pub recent_sessions: Vec<String>,
+    /// The folders those sessions live in, newest first: where Open and Save As start, and the
+    /// Start window's folder list (see `recent`).
+    pub recent_folders: Vec<String>,
+    /// What happens at launch when no session was given (Preferences › Operation › At Launch).
+    pub launch: preferences::LaunchAction,
+    /// The Start window (File › Start Window…, or at launch). Never saved: whether it opens at
+    /// launch is `launch`.
+    #[serde(skip)]
+    pub show_start_window: bool,
     pub docking: docking::Workspace,
     #[serde(default = "docking::mix_default")]
     pub mix_docking: docking::Workspace,
@@ -192,6 +201,9 @@ impl Default for UiState {
     fn default() -> Self {
         UiState {
             recent_sessions: Vec::new(),
+            recent_folders: Vec::new(),
+            launch: preferences::LaunchAction::default(),
+            show_start_window: false,
             docking: docking::edit_default(),
             mix_docking: docking::mix_default(),
             docking_version: docking::LAYOUT_VERSION,
@@ -298,93 +310,22 @@ impl MeterDisplay {
 }
 
 /// An in-progress mouse gesture in the Edit window.
-///
-/// `GainPoint` drags a clip gain breakpoint (`at` is its offset from the clip start); `GainLine` drags the
-/// clip gain line away from its breakpoints. In both, the level follows the pointer's vertical travel from
-/// `anchor_y`, starting at `start_db`.
 #[derive(Debug, Clone)]
 pub enum Gesture {
-    Select {
-        track: TrackId,
-        anchor: Samples,
-        tracks: Vec<TrackId>,
-    },
-    MoveClips(edit_window::ClipDrag),
-    TrimStart {
-        clip: soundcraft_model::ClipId,
-        track: TrackId,
-        to: Samples,
-    },
-    TrimEnd {
-        clip: soundcraft_model::ClipId,
-        track: TrackId,
-        to: Samples,
-    },
-    Fade {
-        clip: soundcraft_model::ClipId,
-        track: TrackId,
-        fade_in: bool,
-        to: Samples,
-    },
-    FadeCurve {
-        clip: soundcraft_model::ClipId,
-        fade_in: bool,
-        curvature: f32,
-        anchor: (f32, f32),
-        height: f32,
-    },
-    Scrub {
-        last: Samples,
-    },
-    Fader {
-        track: TrackId,
-        start_db: f32,
-    },
-    SendFader {
-        track: TrackId,
-        slot: usize,
-    },
-    ClipGain {
-        clip: soundcraft_model::ClipId,
-        track: TrackId,
-        pos: f32,
-        anchor: (f32, f32),
-        fine: bool,
-        fader_bottom: egui::Pos2,
-    },
-    Pencil {
-        track: TrackId,
-        points: Vec<(Samples, f32)>,
-    },
-    Breakpoint {
-        track: TrackId,
-        param: soundcraft_model::AutoParam,
-        at: Samples,
-    },
-    /// `slid` turns on once the pointer has moved sideways from `anchor_x`; until then the point keeps its time.
-    GainPoint {
-        clip: soundcraft_model::ClipId,
-        track: TrackId,
-        at: Samples,
-        start_db: f32,
-        anchor_x: f32,
-        anchor_y: f32,
-        slid: bool,
-    },
-    GainLine {
-        clip: soundcraft_model::ClipId,
-        track: TrackId,
-        start_db: f32,
-        anchor_y: f32,
-    },
-    MidiClip {
-        track: TrackId,
-        from: Samples,
-        to: Samples,
-    },
-    ZoomBox {
-        start: f32,
-    },
+    Select { track: TrackId, anchor: Samples, tracks: Vec<TrackId> },
+    MoveClips { clips: Vec<soundcraft_model::ClipId>, grab_at: Samples, delta: Samples, from_track: TrackId, to_track: TrackId },
+    TrimStart { clip: soundcraft_model::ClipId, track: TrackId, to: Samples },
+    TrimEnd { clip: soundcraft_model::ClipId, track: TrackId, to: Samples },
+    Fade { clip: soundcraft_model::ClipId, track: TrackId, fade_in: bool, to: Samples },
+    FadeCurve { clip: soundcraft_model::ClipId, fade_in: bool, curvature: f32, anchor: (f32, f32), height: f32 },
+    Scrub { last: Samples },
+    Fader { track: TrackId, start_db: f32 },
+    SendFader { track: TrackId, slot: usize },
+    ClipGain { clip: soundcraft_model::ClipId, track: TrackId, pos: f32, anchor: (f32, f32), fine: bool, fader_bottom: egui::Pos2 },
+    Pencil { track: TrackId, points: Vec<(Samples, f32)> },
+    Breakpoint { track: TrackId, param: soundcraft_model::AutoParam, at: Samples },
+    MidiClip { track: TrackId, from: Samples, to: Samples },
+    ZoomBox { start: f32 },
 }
 
 pub struct SoundApp {
@@ -395,14 +336,12 @@ pub struct SoundApp {
     recent_changed: bool,
     /// When the recent sessions were last checked for existence, which list, and the result.
     recent_checked: Option<(f64, Vec<String>, Vec<bool>)>,
+    /// The Start window's transient state (see `start_window`).
+    pub(crate) start: dialogs::start_window::StartState,
     pub player: Option<Player>,
     /// Input capture, opened on first record.
     pub recorder: Option<soundcraft_playback::record::Recorder>,
     record_start: Samples,
-    /// How far behind `record_start` the player was hearing when the pass was punched in on the
-    /// fly (the output latency, see `Player::heard_lag`); 0 for a pass started from stop. The
-    /// MIDI take starts that much earlier: MIDI is placed where it was heard.
-    record_heard_lag: Samples,
     /// Punch range to trim the take to (pre/post-roll recordings).
     punch: Option<Range>,
     recorder_failed: bool,
@@ -512,15 +451,12 @@ pub struct SoundApp {
     sample_reads: Vec<sampler_window::SampleRead>,
     synthetic_grace: u32,
     control_rx: Option<Receiver<ControlRequest>>,
-    /// Agents in the open window through the shared agent link ([`agents::Agents`]).
+    /// Agents in the open window through the ArtCraft Launcher's switch ([`agents::Agents`]).
     #[cfg(not(target_arch = "wasm32"))]
     agents: Option<agents::Agents>,
     /// The folders of the agent whose queued input is still being applied: what that input runs is
     /// the agent's, and stays inside them ([`SoundApp::ui`]).
     agent_input_roots: Option<std::sync::Arc<soundcraft_engine::file_access::AutomationRoots>>,
-    /// A control request (an agent's, or `--control`'s) is running: it may not change who lets
-    /// agents in (`ui.agent_settings`).
-    remote_request: bool,
     /// Gestures whose reply waits for their events to be applied by a UI pass, in request order.
     gesture_acks: VecDeque<control::GestureAck>,
     pending_shots: Vec<control::PendingShot>,

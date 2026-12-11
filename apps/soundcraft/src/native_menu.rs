@@ -68,6 +68,10 @@ impl NativeMenu {
                 self.add_item(app, &submenu, &child.label, &child.path, menus::command_for_path(&child.path, aliases))?;
             } else {
                 submenu.append(&self.add_branch(app, child, aliases)?)?;
+                if child.path == "File > Open" {
+                    // Recent sessions and folders live in the Start window on this menu bar.
+                    self.add_item(app, &submenu, "Start Window…", "", Some("window.start".into()))?;
+                }
             }
         }
         Ok(submenu)

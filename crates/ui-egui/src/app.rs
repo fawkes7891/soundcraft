@@ -35,11 +35,11 @@ impl SoundApp {
             recent_seen: engine.path.clone(),
             recent_changed: false,
             recent_checked: None,
+            start: Default::default(),
             engine,
             player,
             recorder: None,
             record_start: 0,
-            record_heard_lag: 0,
             punch: None,
             recorder_failed: false,
             midi_inputs: None,
@@ -100,7 +100,6 @@ impl SoundApp {
             #[cfg(not(target_arch = "wasm32"))]
             agents: None,
             agent_input_roots: None,
-            remote_request: false,
             gesture_acks: VecDeque::new(),
             pending_shots: Vec::new(),
             doc_epoch: 0,
@@ -150,7 +149,7 @@ impl SoundApp {
         self
     }
 
-    /// Lets agents into this window while they may use it ([`crate::agents::Agents::allowed`]).
+    /// Lets agents into this window while the ArtCraft Launcher's switch names SoundCraft.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn with_agents(mut self, agents: crate::agents::Agents) -> Self {
         self.agents = Some(agents);
@@ -400,8 +399,9 @@ impl SoundApp {
         ops_windows::show(self, &ctx);
         extra_windows::show(self, &ctx);
         recovery::show(self, &ctx);
+        crate::start_window::show(self, &ctx);
         score_editor::show(self, &ctx);
-        palette::show(self, ui);
+        palette::show(self, &ctx);
         dialogs::show(self, &ctx);
         aaf_import::show(self, &ctx);
         updates_ui::show(self, &ctx);
